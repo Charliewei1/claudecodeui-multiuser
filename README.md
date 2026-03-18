@@ -93,6 +93,28 @@ Open `http://localhost:3001` — all your existing sessions are discovered autom
 
 Visit the **[documentation →](https://cloudcli.ai/docs)** for more full configuration options, PM2, remote server setup and more
 
+### Linux + Cloudflare Access
+
+This fork also supports `AUTH_MODE=cloudflare-access` for a UI-only multiuser setup behind Cloudflare Access.
+
+- Keep `AUTH_MODE=local` for first manual bring-up on a Mac mini, WSL, or direct Linux shell.
+- Switch to `AUTH_MODE=cloudflare-access` only after the app is reachable through the protected Cloudflare hostname.
+- In Cloudflare mode, the first authenticated user becomes admin, shared Git config stays single-user, and project/file visibility is filtered in the normal UI.
+- Shell and agent execution paths are not fully isolated in v1; this mode is for UI hiding, not strict multi-tenant security.
+
+Clone/install flow for Linux:
+
+```bash
+git clone <repo-url>
+cd claudecodeui-multiuser
+npm install
+cp .env.example .env
+npm run build
+npm run server
+```
+
+Operator notes, env vars, systemd, and Cloudflare Tunnel guidance live in [docs-for-agents/cloudflare-access-ui-multiuser.md](docs-for-agents/cloudflare-access-ui-multiuser.md).
+
 
 ---
 

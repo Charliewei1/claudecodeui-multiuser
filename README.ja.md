@@ -89,6 +89,28 @@ cloudcli
 
 より詳細な設定オプション、PM2、リモートサーバー設定などについては **[ドキュメントはこちら →](https://cloudcli.ai/docs)** を参照してください。
 
+### Linux + Cloudflare Access
+
+この fork では、Cloudflare Access 配下で使う UI-only の簡易マルチユーザー構成として `AUTH_MODE=cloudflare-access` も利用できます。
+
+- 初回の手動セットアップが Mac mini、WSL、素の Linux シェルなら、まず `AUTH_MODE=local` で起動してください。
+- `AUTH_MODE=cloudflare-access` への切り替えは、Cloudflare Tunnel と Cloudflare Access で保護されたホスト名越しに到達できる状態になってから行ってください。
+- Cloudflare モードでは最初に認証したユーザーが admin になり、Git 設定は共有の 1 つを使い、通常の UI ではプロジェクトとファイルの表示がユーザー別に絞り込まれます。
+- v1 は shell/agent 実行経路まで厳密に隔離しません。目的は UI 上で見せないことです。
+
+Linux への clone / install の最小手順:
+
+```bash
+git clone <repo-url>
+cd claudecodeui-multiuser
+npm install
+cp .env.example .env
+npm run build
+npm run server
+```
+
+運用向けの env 設定、systemd、Cloudflare Tunnel、既知の制約は [docs-for-agents/cloudflare-access-ui-multiuser.md](docs-for-agents/cloudflare-access-ui-multiuser.md) にまとめています。
+
 
 ---
 
