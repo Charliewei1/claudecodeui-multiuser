@@ -68,8 +68,9 @@ import pluginsRoutes from './routes/plugins.js';
 import { startEnabledPluginServers, stopAllPlugins, getPluginPort } from './utils/plugin-process-manager.js';
 import { initializeDatabase, sessionNamesDb, applyCustomSessionNames } from './database/db.js';
 import { configureWebPush } from './services/vapid-keys.js';
-import { validateApiKey, authenticateToken, authenticateWebSocket } from './middleware/auth.js';
-import { IS_PLATFORM } from './constants/config.js';
+import { authenticateToken, authenticateWebSocketRequest, validateApiKey } from './middleware/auth.js';
+import { filterVisibleItems, getVisibleDirectorySuggestions, isPathVisible, canCreateAtPath } from './utils/path-visibility.js';
+import { getVisibilityOptionsForRequest, getVisibilityOptionsForUser } from './utils/visibility-context.js';
 import { getConnectableHost } from '../shared/networkHosts.js';
 
 const VALID_PROVIDERS = ['claude', 'codex', 'cursor', 'gemini'];
@@ -96,6 +97,56 @@ let projectsWatchers = [];
 let projectsWatcherDebounceTimer = null;
 const connectedClients = new Set();
 let isGetProjectsRunning = false; // Flag to prevent reentrant calls
+
+function getClientVisibilityOptions(client) {
+    return getVisibilityOptionsForUser(client?.visibleUser?.pathSlug || null, WORKSPACES_ROOT);
+}
+
+function filterProjectsForVisibility(projects, visibilityOptions) {
+    if (!visibilityOptions) {
+        return projects;
+    }
+
+    return filterVisibleItems(
+        projects,
+        (project) => project.fullPath || project.path || '',
+        visibilityOptions,
+    );
+}
+
+function isVisibleForRequest(req, targetPath) {
+    const visibilityOptions = getVisibilityOptionsForRequest(req, WORKSPACES_ROOT);
+    return !visibilityOptions || isPathVisible(targetPath, visibilityOptions);
+}
+
+function canCreateForRequest(req, targetPath) {
+    const visibilityOptions = getVisibilityOptionsForRequest(req, WORKSPACES_ROOT);
+    return !visibilityOptions || canCreateAtPath(targetPath, visibilityOptions);
+}
+
+async function resolveVisibleProjectDirectory(req, projectName) {
+    const projectRoot = await extractProjectDirectory(projectName).catch(() => null);
+    if (!projectRoot) {
+        return null;
+    }
+
+    return isVisibleForRequest(req, projectRoot) ? projectRoot : null;
+}
+
+function filterFileTreeByVisibility(nodes, visibilityOptions) {
+    if (!visibilityOptions) {
+        return nodes;
+    }
+
+    return nodes
+        .filter((node) => isPathVisible(node.path, visibilityOptions))
+        .map((node) => ({
+            ...node,
+            children: Array.isArray(node.children)
+                ? filterFileTreeByVisibility(node.children, visibilityOptions)
+                : node.children,
+        }));
+}
 
 // Broadcast progress to all connected WebSocket clients
 function broadcastProgress(progress) {
@@ -151,18 +202,17 @@ async function setupProjectsWatcher() {
                 const updatedProjects = await getProjects(broadcastProgress);
 
                 // Notify all connected clients about the project changes
-                const updateMessage = JSON.stringify({
-                    type: 'projects_updated',
-                    projects: updatedProjects,
-                    timestamp: new Date().toISOString(),
-                    changeType: eventType,
-                    changedFile: path.relative(rootPath, filePath),
-                    watchProvider: provider
-                });
-
                 connectedClients.forEach(client => {
                     if (client.readyState === WebSocket.OPEN) {
-                        client.send(updateMessage);
+                        const visibleProjects = filterProjectsForVisibility(updatedProjects, getClientVisibilityOptions(client));
+                        client.send(JSON.stringify({
+                            type: 'projects_updated',
+                            projects: visibleProjects,
+                            timestamp: new Date().toISOString(),
+                            changeType: eventType,
+                            changedFile: path.relative(rootPath, filePath),
+                            watchProvider: provider
+                        }));
                     }
                 });
 
@@ -290,38 +340,25 @@ function shouldAutoOpenUrlFromOutput(value = '') {
 // Single WebSocket server that handles both paths
 const wss = new WebSocketServer({
     server,
-    verifyClient: (info) => {
+    verifyClient: (info, done) => {
         console.log('WebSocket connection attempt to:', info.req.url);
+        authenticateWebSocketRequest(info.req)
+            .then((authResult) => {
+                if (!authResult) {
+                    console.log('[WARN] WebSocket authentication failed');
+                    done(false, 401, 'Unauthorized');
+                    return;
+                }
 
-        // Platform mode: always allow connection
-        if (IS_PLATFORM) {
-            const user = authenticateWebSocket(null); // Will return first user
-            if (!user) {
-                console.log('[WARN] Platform mode: No user found in database');
-                return false;
-            }
-            info.req.user = user;
-            console.log('[OK] Platform mode WebSocket authenticated for user:', user.username);
-            return true;
-        }
-
-        // Normal mode: verify token
-        // Extract token from query parameters or headers
-        const url = new URL(info.req.url, 'http://localhost');
-        const token = url.searchParams.get('token') ||
-            info.req.headers.authorization?.split(' ')[1];
-
-        // Verify token
-        const user = authenticateWebSocket(token);
-        if (!user) {
-            console.log('[WARN] WebSocket authentication failed');
-            return false;
-        }
-
-        // Store user info in the request for later use
-        info.req.user = user;
-        console.log('[OK] WebSocket authenticated for user:', user.username);
-        return true;
+                info.req.user = authResult.user;
+                info.req.visibleUser = authResult.visibleUser;
+                console.log('[OK] WebSocket authenticated for user:', authResult.visibleUser?.username || authResult.user?.username);
+                done(true);
+            })
+            .catch((error) => {
+                console.error('[WARN] WebSocket authentication error:', error);
+                done(false, 401, 'Unauthorized');
+            });
     }
 });
 
@@ -492,7 +529,8 @@ app.post('/api/system/update', authenticateToken, async (req, res) => {
 app.get('/api/projects', authenticateToken, async (req, res) => {
     try {
         const projects = await getProjects(broadcastProgress);
-        res.json(projects);
+        const visibilityOptions = getVisibilityOptionsForRequest(req, WORKSPACES_ROOT);
+        res.json(filterProjectsForVisibility(projects, visibilityOptions));
     } catch (error) {
         res.status(500).json({ error: error.message });
     }
@@ -500,6 +538,11 @@ app.get('/api/projects', authenticateToken, async (req, res) => {
 
 app.get('/api/projects/:projectName/sessions', authenticateToken, async (req, res) => {
     try {
+        const projectRoot = await resolveVisibleProjectDirectory(req, req.params.projectName);
+        if (!projectRoot) {
+            return res.status(404).json({ error: 'Project not found' });
+        }
+
         const { limit = 5, offset = 0 } = req.query;
         const result = await getSessions(req.params.projectName, parseInt(limit), parseInt(offset));
         applyCustomSessionNames(result.sessions, 'claude');
@@ -514,6 +557,11 @@ app.get('/api/projects/:projectName/sessions/:sessionId/messages', authenticateT
     try {
         const { projectName, sessionId } = req.params;
         const { limit, offset } = req.query;
+
+        const projectRoot = await resolveVisibleProjectDirectory(req, projectName);
+        if (!projectRoot) {
+            return res.status(404).json({ error: 'Project not found' });
+        }
 
         // Parse limit and offset if provided
         const parsedLimit = limit ? parseInt(limit, 10) : null;
@@ -537,6 +585,11 @@ app.get('/api/projects/:projectName/sessions/:sessionId/messages', authenticateT
 // Rename project endpoint
 app.put('/api/projects/:projectName/rename', authenticateToken, async (req, res) => {
     try {
+        const projectRoot = await resolveVisibleProjectDirectory(req, req.params.projectName);
+        if (!projectRoot || !canCreateForRequest(req, projectRoot)) {
+            return res.status(404).json({ error: 'Project not found' });
+        }
+
         const { displayName } = req.body;
         await renameProject(req.params.projectName, displayName);
         res.json({ success: true });
@@ -549,6 +602,11 @@ app.put('/api/projects/:projectName/rename', authenticateToken, async (req, res)
 app.delete('/api/projects/:projectName/sessions/:sessionId', authenticateToken, async (req, res) => {
     try {
         const { projectName, sessionId } = req.params;
+        const projectRoot = await resolveVisibleProjectDirectory(req, projectName);
+        if (!projectRoot || !canCreateForRequest(req, projectRoot)) {
+            return res.status(404).json({ error: 'Project not found' });
+        }
+
         console.log(`[API] Deleting session: ${sessionId} from project: ${projectName}`);
         await deleteSession(projectName, sessionId);
         sessionNamesDb.deleteName(sessionId, 'claude');
@@ -590,6 +648,11 @@ app.put('/api/sessions/:sessionId/rename', authenticateToken, async (req, res) =
 app.delete('/api/projects/:projectName', authenticateToken, async (req, res) => {
     try {
         const { projectName } = req.params;
+        const projectRoot = await resolveVisibleProjectDirectory(req, projectName);
+        if (!projectRoot || !canCreateForRequest(req, projectRoot)) {
+            return res.status(404).json({ error: 'Project not found' });
+        }
+
         const force = req.query.force === 'true';
         await deleteProject(projectName, force);
         res.json({ success: true });
@@ -607,7 +670,12 @@ app.post('/api/projects/create', authenticateToken, async (req, res) => {
             return res.status(400).json({ error: 'Project path is required' });
         }
 
-        const project = await addProjectManually(projectPath.trim());
+        const resolvedProjectPath = path.resolve(projectPath.trim());
+        if (!isVisibleForRequest(req, resolvedProjectPath)) {
+            return res.status(403).json({ error: 'Project path is not visible to the current user' });
+        }
+
+        const project = await addProjectManually(resolvedProjectPath);
         res.json({ success: true, project });
     } catch (error) {
         console.error('Error creating project:', error);
@@ -620,6 +688,7 @@ app.get('/api/search/conversations', authenticateToken, async (req, res) => {
     const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const parsedLimit = Number.parseInt(String(req.query.limit), 10);
     const limit = Number.isNaN(parsedLimit) ? 50 : Math.max(1, Math.min(parsedLimit, 100));
+    const visibilityOptions = getVisibilityOptionsForRequest(req, WORKSPACES_ROOT);
 
     if (query.length < 2) {
         return res.status(400).json({ error: 'Query must be at least 2 characters' });
@@ -637,9 +706,12 @@ app.get('/api/search/conversations', authenticateToken, async (req, res) => {
     req.on('close', () => { closed = true; abortController.abort(); });
 
     try {
-        await searchConversations(query, limit, ({ projectResult, totalMatches, scannedProjects, totalProjects }) => {
+        await searchConversations(query, limit, async ({ projectResult, totalMatches, scannedProjects, totalProjects }) => {
             if (closed) return;
             if (projectResult) {
+                if (visibilityOptions && !isPathVisible(projectResult.projectPath || '', visibilityOptions)) {
+                    return;
+                }
                 res.write(`event: result\ndata: ${JSON.stringify({ projectResult, totalMatches, scannedProjects, totalProjects })}\n\n`);
             } else {
                 res.write(`event: progress\ndata: ${JSON.stringify({ totalMatches, scannedProjects, totalProjects })}\n\n`);
@@ -741,9 +813,12 @@ app.get('/api/browse-filesystem', authenticateToken, async (req, res) => {
             suggestions.push(...directories);
         }
 
+        const visibilityOptions = getVisibilityOptionsForRequest(req, WORKSPACES_ROOT);
+        const visibleSuggestions = getVisibleDirectorySuggestions(suggestions, visibilityOptions);
+
         res.json({
             path: resolvedPath,
-            suggestions: suggestions
+            suggestions: visibleSuggestions
         });
 
     } catch (error) {
@@ -765,6 +840,10 @@ app.post('/api/create-folder', authenticateToken, async (req, res) => {
             return res.status(403).json({ error: validation.error });
         }
         const targetPath = validation.resolvedPath || resolvedInput;
+        if (!canCreateForRequest(req, targetPath)) {
+            return res.status(403).json({ error: 'Cannot create folders in another user\'s private area' });
+        }
+
         const parentDir = path.dirname(targetPath);
         try {
             await fs.promises.access(parentDir);
@@ -804,7 +883,7 @@ app.get('/api/projects/:projectName/file', authenticateToken, async (req, res) =
             return res.status(400).json({ error: 'Invalid file path' });
         }
 
-        const projectRoot = await extractProjectDirectory(projectName).catch(() => null);
+        const projectRoot = await resolveVisibleProjectDirectory(req, projectName);
         if (!projectRoot) {
             return res.status(404).json({ error: 'Project not found' });
         }
@@ -816,6 +895,9 @@ app.get('/api/projects/:projectName/file', authenticateToken, async (req, res) =
         const normalizedRoot = path.resolve(projectRoot) + path.sep;
         if (!resolved.startsWith(normalizedRoot)) {
             return res.status(403).json({ error: 'Path must be under project root' });
+        }
+        if (!isVisibleForRequest(req, resolved)) {
+            return res.status(403).json({ error: 'Path is not visible to the current user' });
         }
 
         const content = await fsPromises.readFile(resolved, 'utf8');
@@ -844,7 +926,7 @@ app.get('/api/projects/:projectName/files/content', authenticateToken, async (re
             return res.status(400).json({ error: 'Invalid file path' });
         }
 
-        const projectRoot = await extractProjectDirectory(projectName).catch(() => null);
+        const projectRoot = await resolveVisibleProjectDirectory(req, projectName);
         if (!projectRoot) {
             return res.status(404).json({ error: 'Project not found' });
         }
@@ -853,6 +935,9 @@ app.get('/api/projects/:projectName/files/content', authenticateToken, async (re
         const normalizedRoot = path.resolve(projectRoot) + path.sep;
         if (!resolved.startsWith(normalizedRoot)) {
             return res.status(403).json({ error: 'Path must be under project root' });
+        }
+        if (!isVisibleForRequest(req, resolved)) {
+            return res.status(403).json({ error: 'Path is not visible to the current user' });
         }
 
         // Check if file exists
@@ -901,7 +986,7 @@ app.put('/api/projects/:projectName/file', authenticateToken, async (req, res) =
             return res.status(400).json({ error: 'Content is required' });
         }
 
-        const projectRoot = await extractProjectDirectory(projectName).catch(() => null);
+        const projectRoot = await resolveVisibleProjectDirectory(req, projectName);
         if (!projectRoot) {
             return res.status(404).json({ error: 'Project not found' });
         }
@@ -913,6 +998,9 @@ app.put('/api/projects/:projectName/file', authenticateToken, async (req, res) =
         const normalizedRoot = path.resolve(projectRoot) + path.sep;
         if (!resolved.startsWith(normalizedRoot)) {
             return res.status(403).json({ error: 'Path must be under project root' });
+        }
+        if (!canCreateForRequest(req, resolved)) {
+            return res.status(403).json({ error: 'Cannot write inside another user\'s private area' });
         }
 
         // Write the new content
@@ -941,13 +1029,9 @@ app.get('/api/projects/:projectName/files', authenticateToken, async (req, res) 
         // Using fsPromises from import
 
         // Use extractProjectDirectory to get the actual project path
-        let actualPath;
-        try {
-            actualPath = await extractProjectDirectory(req.params.projectName);
-        } catch (error) {
-            console.error('Error extracting project directory:', error);
-            // Fallback to simple dash replacement
-            actualPath = req.params.projectName.replace(/-/g, '/');
+        const actualPath = await resolveVisibleProjectDirectory(req, req.params.projectName);
+        if (!actualPath) {
+            return res.status(404).json({ error: 'Project not found' });
         }
 
         // Check if path exists
@@ -957,9 +1041,9 @@ app.get('/api/projects/:projectName/files', authenticateToken, async (req, res) 
             return res.status(404).json({ error: `Project path not found: ${actualPath}` });
         }
 
+        const visibilityOptions = getVisibilityOptionsForRequest(req, WORKSPACES_ROOT);
         const files = await getFileTree(actualPath, 10, 0, true);
-        const hiddenFiles = files.filter(f => f.name.startsWith('.'));
-        res.json(files);
+        res.json(filterFileTreeByVisibility(files, visibilityOptions));
     } catch (error) {
         console.error('[ERROR] File tree error:', error.message);
         res.status(500).json({ error: error.message });
@@ -1034,7 +1118,7 @@ app.post('/api/projects/:projectName/files/create', authenticateToken, async (re
         }
 
         // Get project root
-        const projectRoot = await extractProjectDirectory(projectName).catch(() => null);
+        const projectRoot = await resolveVisibleProjectDirectory(req, projectName);
         if (!projectRoot) {
             return res.status(404).json({ error: 'Project not found' });
         }
@@ -1048,6 +1132,9 @@ app.post('/api/projects/:projectName/files/create', authenticateToken, async (re
         }
 
         const resolvedPath = validation.resolved;
+        if (!canCreateForRequest(req, resolvedPath)) {
+            return res.status(403).json({ error: 'Cannot create items in another user\'s private area' });
+        }
 
         // Check if already exists
         try {
@@ -1107,7 +1194,7 @@ app.put('/api/projects/:projectName/files/rename', authenticateToken, async (req
         }
 
         // Get project root
-        const projectRoot = await extractProjectDirectory(projectName).catch(() => null);
+        const projectRoot = await resolveVisibleProjectDirectory(req, projectName);
         if (!projectRoot) {
             return res.status(404).json({ error: 'Project not found' });
         }
@@ -1119,6 +1206,9 @@ app.put('/api/projects/:projectName/files/rename', authenticateToken, async (req
         }
 
         const resolvedOldPath = oldValidation.resolved;
+        if (!isVisibleForRequest(req, resolvedOldPath) || !canCreateForRequest(req, resolvedOldPath)) {
+            return res.status(403).json({ error: 'Path is not writable for the current user' });
+        }
 
         // Check if old path exists
         try {
@@ -1133,6 +1223,9 @@ app.put('/api/projects/:projectName/files/rename', authenticateToken, async (req
         const newValidation = validatePathInProject(projectRoot, resolvedNewPath);
         if (!newValidation.valid) {
             return res.status(403).json({ error: newValidation.error });
+        }
+        if (!canCreateForRequest(req, resolvedNewPath)) {
+            return res.status(403).json({ error: 'Cannot rename into another user\'s private area' });
         }
 
         // Check if new path already exists
@@ -1179,7 +1272,7 @@ app.delete('/api/projects/:projectName/files', authenticateToken, async (req, re
         }
 
         // Get project root
-        const projectRoot = await extractProjectDirectory(projectName).catch(() => null);
+        const projectRoot = await resolveVisibleProjectDirectory(req, projectName);
         if (!projectRoot) {
             return res.status(404).json({ error: 'Project not found' });
         }
@@ -1191,6 +1284,9 @@ app.delete('/api/projects/:projectName/files', authenticateToken, async (req, re
         }
 
         const resolvedPath = validation.resolved;
+        if (!isVisibleForRequest(req, resolvedPath) || !canCreateForRequest(req, resolvedPath)) {
+            return res.status(403).json({ error: 'Path is not writable for the current user' });
+        }
 
         // Check if path exists and get stats
         let stats;
@@ -1297,7 +1393,7 @@ const uploadFilesHandler = async (req, res) => {
             }
 
             // Get project root
-            const projectRoot = await extractProjectDirectory(projectName).catch(() => null);
+            const projectRoot = await resolveVisibleProjectDirectory(req, projectName);
             if (!projectRoot) {
                 return res.status(404).json({ error: 'Project not found' });
             }
@@ -1324,6 +1420,9 @@ const uploadFilesHandler = async (req, res) => {
                 resolvedTargetDir = validation.resolved;
                 console.log('[DEBUG] Resolved target dir:', resolvedTargetDir);
             }
+            if (!canCreateForRequest(req, resolvedTargetDir)) {
+                return res.status(403).json({ error: 'Cannot upload into another user\'s private area' });
+            }
 
             // Ensure target directory exists
             try {
@@ -1347,6 +1446,11 @@ const uploadFilesHandler = async (req, res) => {
                 if (!destValidation.valid) {
                     console.log('[DEBUG] Destination validation failed for:', destPath);
                     // Clean up temp file
+                    await fsPromises.unlink(file.path).catch(() => {});
+                    continue;
+                }
+                if (!canCreateForRequest(req, destPath)) {
+                    console.log('[DEBUG] Destination visibility denied for:', destPath);
                     await fsPromises.unlink(file.path).catch(() => {});
                     continue;
                 }
@@ -1495,6 +1599,7 @@ class WebSocketWriter {
 // Handle chat WebSocket connections
 function handleChatConnection(ws, request) {
     console.log('[INFO] Chat WebSocket connected');
+    ws.visibleUser = request?.visibleUser || null;
 
     // Add to connected clients for project updates
     connectedClients.add(ws);

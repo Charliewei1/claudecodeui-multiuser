@@ -1967,8 +1967,9 @@ async function searchConversations(query, limit = 50, onProjectResult = null, si
 
       const projectName = projectEntry.name;
       const projectDir = path.join(claudeDir, projectName);
+      const actualProjectDir = await extractProjectDirectory(projectName);
       const displayName = config[projectName]?.displayName
-        || await generateDisplayName(projectName);
+        || await generateDisplayName(projectName, actualProjectDir);
 
       let files;
       try {
@@ -1984,6 +1985,7 @@ async function searchConversations(query, limit = 50, onProjectResult = null, si
       const projectResult = {
         projectName,
         projectDisplayName: displayName,
+        projectPath: actualProjectDir,
         sessions: []
       };
 
@@ -2126,10 +2128,10 @@ async function searchConversations(query, limit = 50, onProjectResult = null, si
       if (projectResult.sessions.length > 0) {
         results.push(projectResult);
         if (onProjectResult) {
-          onProjectResult({ projectResult, totalMatches, scannedProjects, totalProjects });
+          await onProjectResult({ projectResult, totalMatches, scannedProjects, totalProjects });
         }
       } else if (onProjectResult && scannedProjects % 10 === 0) {
-        onProjectResult({ projectResult: null, totalMatches, scannedProjects, totalProjects });
+        await onProjectResult({ projectResult: null, totalMatches, scannedProjects, totalProjects });
       }
     }
   } catch {

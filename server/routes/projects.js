@@ -4,6 +4,8 @@ import path from 'path';
 import { spawn } from 'child_process';
 import os from 'os';
 import { addProjectManually } from '../projects.js';
+import { canCreateAtPath, isPathVisible } from '../utils/path-visibility.js';
+import { getVisibilityOptionsForRequest } from '../utils/visibility-context.js';
 
 const router = express.Router();
 
@@ -161,6 +163,10 @@ export async function validateWorkspacePath(requestedPath) {
   }
 }
 
+function getRequestVisibilityOptions(req) {
+  return getVisibilityOptionsForRequest(req, WORKSPACES_ROOT);
+}
+
 /**
  * Create a new workspace
  * POST /api/projects/create-workspace
@@ -195,9 +201,14 @@ router.post('/create-workspace', async (req, res) => {
     }
 
     const absolutePath = validation.resolvedPath;
+    const visibilityOptions = getRequestVisibilityOptions(req);
 
     // Handle existing workspace
     if (workspaceType === 'existing') {
+      if (visibilityOptions && !isPathVisible(absolutePath, visibilityOptions)) {
+        return res.status(403).json({ error: 'Workspace path is not visible to the current user' });
+      }
+
       // Check if the path exists
       try {
         await fs.access(absolutePath);
@@ -225,6 +236,10 @@ router.post('/create-workspace', async (req, res) => {
 
     // Handle new workspace creation
     if (workspaceType === 'new') {
+      if (visibilityOptions && !canCreateAtPath(absolutePath, visibilityOptions)) {
+        return res.status(403).json({ error: 'Cannot create a workspace inside another user\'s private area' });
+      }
+
       // Create the directory if it doesn't exist
       await fs.mkdir(absolutePath, { recursive: true });
 
@@ -359,6 +374,12 @@ router.get('/clone-progress', async (req, res) => {
     }
 
     const absolutePath = validation.resolvedPath;
+    const visibilityOptions = getRequestVisibilityOptions(req);
+    if (visibilityOptions && !canCreateAtPath(absolutePath, visibilityOptions)) {
+      sendEvent('error', { message: 'Cannot create a workspace inside another user\'s private area' });
+      res.end();
+      return;
+    }
 
     await fs.mkdir(absolutePath, { recursive: true });
 
