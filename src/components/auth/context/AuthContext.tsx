@@ -1,9 +1,16 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { IS_PLATFORM } from '../../../constants/config';
 import { api } from '../../../utils/api';
-import { AUTH_ERROR_MESSAGES, AUTH_TOKEN_STORAGE_KEY } from '../constants';
+import {
+  AUTH_ERROR_MESSAGES,
+  AUTH_MODE_STORAGE_KEY,
+  AUTH_TOKEN_STORAGE_KEY,
+  CLOUDFLARE_ACCESS_AUTH_MODE,
+  LOCAL_AUTH_MODE,
+} from '../constants';
 import type {
   AuthContextValue,
+  AuthMode,
   AuthProviderProps,
   AuthSessionPayload,
   AuthStatusPayload,
@@ -16,9 +23,18 @@ import { parseJsonSafely, resolveApiErrorMessage } from '../utils';
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 const readStoredToken = (): string | null => localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+const readStoredAuthMode = (): AuthMode => (
+  localStorage.getItem(AUTH_MODE_STORAGE_KEY) === CLOUDFLARE_ACCESS_AUTH_MODE
+    ? CLOUDFLARE_ACCESS_AUTH_MODE
+    : LOCAL_AUTH_MODE
+);
 
 const persistToken = (token: string) => {
   localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+};
+
+const persistAuthMode = (authMode: AuthMode) => {
+  localStorage.setItem(AUTH_MODE_STORAGE_KEY, authMode);
 };
 
 const clearStoredToken = () => {
@@ -37,6 +53,8 @@ export function useAuth(): AuthContextValue {
 export function AuthProvider({ children }: AuthProviderProps) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [token, setToken] = useState<string | null>(() => readStoredToken());
+  const [authMode, setAuthMode] = useState<AuthMode>(() => readStoredAuthMode());
+  const [requiresCloudflareAccess, setRequiresCloudflareAccess] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
   const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState(true);
@@ -81,6 +99,10 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
       const statusResponse = await api.auth.status();
       const statusPayload = await parseJsonSafely<AuthStatusPayload>(statusResponse);
+      const nextAuthMode = statusPayload?.authMode ?? LOCAL_AUTH_MODE;
+      setAuthMode(nextAuthMode);
+      setRequiresCloudflareAccess(Boolean(statusPayload?.requiresCloudflareAccess));
+      persistAuthMode(nextAuthMode);
 
       if (statusPayload?.needsSetup) {
         setNeedsSetup(true);
@@ -88,6 +110,21 @@ export function AuthProvider({ children }: AuthProviderProps) {
       }
 
       setNeedsSetup(false);
+
+      if (nextAuthMode === CLOUDFLARE_ACCESS_AUTH_MODE) {
+        const userResponse = await api.auth.user();
+        const userPayload = await parseJsonSafely<AuthUserPayload>(userResponse);
+        if (!userResponse.ok || !userPayload?.user) {
+          clearSession();
+          setError(resolveApiErrorMessage(userPayload, AUTH_ERROR_MESSAGES.cloudflareAccessRequired));
+          return;
+        }
+
+        setUser(userPayload.user);
+        setError(null);
+        await checkOnboardingStatus();
+        return;
+      }
 
       if (!token) {
         return;
@@ -106,6 +143,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       }
 
       setUser(userPayload.user);
+      setError(null);
       await checkOnboardingStatus();
     } catch (caughtError) {
       console.error('[Auth] Auth status check failed:', caughtError);
@@ -118,6 +156,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
   useEffect(() => {
     if (IS_PLATFORM) {
       setUser({ username: 'platform-user' });
+      setAuthMode(LOCAL_AUTH_MODE);
       setNeedsSetup(false);
       void checkOnboardingStatus().finally(() => {
         setIsLoading(false);
@@ -130,6 +169,10 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
   const login = useCallback<AuthContextValue['login']>(
     async (username, password) => {
+      if (authMode === CLOUDFLARE_ACCESS_AUTH_MODE) {
+        return { success: false, error: AUTH_ERROR_MESSAGES.cloudflareAccessRequired };
+      }
+
       try {
         setError(null);
         const response = await api.auth.login(username, password);
@@ -151,11 +194,15 @@ export function AuthProvider({ children }: AuthProviderProps) {
         return { success: false, error: AUTH_ERROR_MESSAGES.networkError };
       }
     },
-    [checkOnboardingStatus, setSession],
+    [authMode, checkOnboardingStatus, setSession],
   );
 
   const register = useCallback<AuthContextValue['register']>(
     async (username, password) => {
+      if (authMode === CLOUDFLARE_ACCESS_AUTH_MODE) {
+        return { success: false, error: AUTH_ERROR_MESSAGES.cloudflareAccessRequired };
+      }
+
       try {
         setError(null);
         const response = await api.auth.register(username, password);
@@ -177,24 +224,26 @@ export function AuthProvider({ children }: AuthProviderProps) {
         return { success: false, error: AUTH_ERROR_MESSAGES.networkError };
       }
     },
-    [checkOnboardingStatus, setSession],
+    [authMode, checkOnboardingStatus, setSession],
   );
 
   const logout = useCallback(() => {
     const tokenToInvalidate = token;
     clearSession();
 
-    if (tokenToInvalidate) {
+    if (tokenToInvalidate || authMode === CLOUDFLARE_ACCESS_AUTH_MODE) {
       void api.auth.logout().catch((caughtError: unknown) => {
         console.error('Logout endpoint error:', caughtError);
       });
     }
-  }, [clearSession, token]);
+  }, [authMode, clearSession, token]);
 
   const contextValue = useMemo<AuthContextValue>(
     () => ({
       user,
       token,
+      authMode,
+      requiresCloudflareAccess,
       isLoading,
       needsSetup,
       hasCompletedOnboarding,
@@ -205,12 +254,14 @@ export function AuthProvider({ children }: AuthProviderProps) {
       refreshOnboardingStatus,
     }),
     [
+      authMode,
       error,
       hasCompletedOnboarding,
       isLoading,
       login,
       logout,
       needsSetup,
+      requiresCloudflareAccess,
       refreshOnboardingStatus,
       register,
       token,

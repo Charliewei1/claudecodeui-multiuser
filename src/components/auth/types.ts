@@ -1,8 +1,15 @@
 import type { ReactNode } from 'react';
 
+export type AuthMode = 'local' | 'cloudflare-access';
+
 export type AuthUser = {
   id?: number | string;
   username: string;
+  email?: string | null;
+  pathSlug?: string | null;
+  isAdmin?: boolean;
+  authProvider?: string;
+  authMode?: AuthMode;
   [key: string]: unknown;
 };
 
@@ -17,10 +24,15 @@ export type AuthSessionPayload = {
 
 export type AuthStatusPayload = {
   needsSetup?: boolean;
+  authMode?: AuthMode;
+  requiresCloudflareAccess?: boolean;
 };
 
 export type AuthUserPayload = {
+  authMode?: AuthMode;
   user?: AuthUser;
+  error?: string;
+  message?: string;
 };
 
 export type OnboardingStatusPayload = {
@@ -35,6 +47,8 @@ export type ApiErrorPayload = {
 export type AuthContextValue = {
   user: AuthUser | null;
   token: string | null;
+  authMode: AuthMode;
+  requiresCloudflareAccess: boolean;
   isLoading: boolean;
   needsSetup: boolean;
   hasCompletedOnboarding: boolean;

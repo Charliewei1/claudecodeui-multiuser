@@ -1,4 +1,9 @@
 import { api } from '../../../utils/api';
+import {
+  AUTH_MODE_STORAGE_KEY,
+  AUTH_TOKEN_STORAGE_KEY,
+  CLOUDFLARE_ACCESS_AUTH_MODE,
+} from '../../auth/constants';
 import type {
   BrowseFilesystemResponse,
   CloneProgressEvent,
@@ -95,10 +100,12 @@ const buildCloneProgressQuery = ({
     query.set('newGithubToken', newGithubToken.trim());
   }
 
-  // EventSource cannot send custom headers, so the auth token is passed as query.
-  const authToken = localStorage.getItem('auth-token');
-  if (authToken) {
-    query.set('token', authToken);
+  if (localStorage.getItem(AUTH_MODE_STORAGE_KEY) !== CLOUDFLARE_ACCESS_AUTH_MODE) {
+    // EventSource cannot send custom headers, so local auth tokens still need to travel as query params.
+    const authToken = localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    if (authToken) {
+      query.set('token', authToken);
+    }
   }
 
   return query.toString();

@@ -1,6 +1,7 @@
 import { Settings, ArrowUpCircle } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import type { ReleaseInfo } from '../../../../types/sharedTypes';
+import { useAuth } from '../../../auth/context/AuthContext';
 
 const DISCORD_INVITE_URL = 'https://discord.gg/buxwujPNRE';
 
@@ -29,8 +30,35 @@ export default function SidebarFooter({
   onShowSettings,
   t,
 }: SidebarFooterProps) {
+  const { user } = useAuth();
+  const isCloudflareUser = user?.authProvider === 'cloudflare-access' && typeof user?.email === 'string';
+  const identityBadge = isCloudflareUser
+    ? `${user.email}${user?.isAdmin ? ' · admin' : ''}`
+    : null;
+  const identitySubtext = isCloudflareUser && user?.pathSlug
+    ? `slug: ${user.pathSlug}`
+    : null;
+
   return (
     <div className="flex-shrink-0" style={{ paddingBottom: 'env(safe-area-inset-bottom, 0)' }}>
+      {identityBadge && (
+        <>
+          <div className="nav-divider" />
+          <div className="px-3 py-2">
+            <div className="rounded-xl border border-border/70 bg-muted/30 px-3 py-2">
+              <p className="truncate text-xs font-medium text-foreground" title={identityBadge}>
+                {identityBadge}
+              </p>
+              {identitySubtext && (
+                <p className="mt-0.5 truncate text-[11px] text-muted-foreground" title={identitySubtext}>
+                  {identitySubtext}
+                </p>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+
       {/* Update banner */}
       {updateAvailable && (
         <>

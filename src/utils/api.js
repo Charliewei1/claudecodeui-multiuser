@@ -1,8 +1,16 @@
 import { IS_PLATFORM } from "../constants/config";
+import {
+  AUTH_MODE_STORAGE_KEY,
+  AUTH_TOKEN_STORAGE_KEY,
+  CLOUDFLARE_ACCESS_AUTH_MODE,
+} from "../components/auth/constants";
+
+const readAuthMode = () => localStorage.getItem(AUTH_MODE_STORAGE_KEY);
+const shouldUseCookieAuth = () => IS_PLATFORM || readAuthMode() === CLOUDFLARE_ACCESS_AUTH_MODE;
 
 // Utility function for authenticated API calls
 export const authenticatedFetch = (url, options = {}) => {
-  const token = localStorage.getItem('auth-token');
+  const token = localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
 
   const defaultHeaders = {};
 
@@ -11,7 +19,7 @@ export const authenticatedFetch = (url, options = {}) => {
     defaultHeaders['Content-Type'] = 'application/json';
   }
 
-  if (!IS_PLATFORM && token) {
+  if (!shouldUseCookieAuth() && token) {
     defaultHeaders['Authorization'] = `Bearer ${token}`;
   }
 
@@ -24,7 +32,7 @@ export const authenticatedFetch = (url, options = {}) => {
   }).then((response) => {
     const refreshedToken = response.headers.get('X-Refreshed-Token');
     if (refreshedToken) {
-      localStorage.setItem('auth-token', refreshedToken);
+      localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, refreshedToken);
     }
     return response;
   });
@@ -101,9 +109,13 @@ export const api = {
       method: 'DELETE',
     }),
   searchConversationsUrl: (query, limit = 50) => {
-    const token = localStorage.getItem('auth-token');
     const params = new URLSearchParams({ q: query, limit: String(limit) });
-    if (token) params.set('token', token);
+    if (!shouldUseCookieAuth()) {
+      const token = localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+      if (token) {
+        params.set('token', token);
+      }
+    }
     return `/api/search/conversations?${params.toString()}`;
   },
   createProject: (path) =>

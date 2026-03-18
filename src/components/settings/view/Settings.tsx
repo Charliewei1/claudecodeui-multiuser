@@ -1,3 +1,4 @@
+import { useEffect, useMemo } from 'react';
 import { X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import ProviderLoginModal from '../../provider-auth/view/ProviderLoginModal';
@@ -14,10 +15,12 @@ import TasksSettingsTab from '../view/tabs/tasks-settings/TasksSettingsTab';
 import PluginSettingsTab from '../../plugins/view/PluginSettingsTab';
 import { useSettingsController } from '../hooks/useSettingsController';
 import { useWebPush } from '../../../hooks/useWebPush';
-import type { SettingsProps } from '../types/types';
+import { useAuth } from '../../auth/context/AuthContext';
+import type { SettingsMainTab, SettingsProps } from '../types/types';
 
 function Settings({ isOpen, onClose, projects = [], initialTab = 'agents' }: SettingsProps) {
   const { t } = useTranslation('settings');
+  const { authMode, user } = useAuth();
   const {
     activeTab,
     setActiveTab,
@@ -73,6 +76,13 @@ function Settings({ isOpen, onClose, projects = [], initialTab = 'agents' }: Set
     projects,
     onClose,
   });
+  const allowedTabs = useMemo<SettingsMainTab[]>(() => {
+    if (authMode === 'cloudflare-access' && !user?.isAdmin) {
+      return ['appearance', 'tasks'];
+    }
+
+    return ['agents', 'appearance', 'git', 'api', 'tasks', 'notifications', 'plugins'];
+  }, [authMode, user?.isAdmin]);
 
   const {
     permission: pushPermission,
@@ -99,6 +109,12 @@ function Settings({ isOpen, onClose, projects = [], initialTab = 'agents' }: Set
       channels: { ...notificationPreferences.channels, webPush: false },
     });
   };
+
+  useEffect(() => {
+    if (!allowedTabs.includes(activeTab)) {
+      setActiveTab(allowedTabs[0]);
+    }
+  }, [activeTab, allowedTabs, setActiveTab]);
 
   if (!isOpen) {
     return null;
@@ -135,7 +151,7 @@ function Settings({ isOpen, onClose, projects = [], initialTab = 'agents' }: Set
 
         {/* Body: sidebar + content */}
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-          <SettingsSidebar activeTab={activeTab} onChange={setActiveTab} />
+          <SettingsSidebar activeTab={activeTab} allowedTabs={allowedTabs} onChange={setActiveTab} />
 
           {/* Content */}
           <main className="flex-1 overflow-y-auto">
