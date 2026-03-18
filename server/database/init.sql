@@ -18,6 +18,25 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
 CREATE INDEX IF NOT EXISTS idx_users_active ON users(is_active);
 
+-- External identities discovered from upstream auth providers such as
+-- Cloudflare Access. These are used for UI-level multiuser visibility rules.
+CREATE TABLE IF NOT EXISTS external_identities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL,
+    email TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    is_admin BOOLEAN DEFAULT 0,
+    first_seen_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    last_seen_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(provider, email),
+    UNIQUE(provider, slug)
+);
+
+CREATE INDEX IF NOT EXISTS idx_external_identities_provider_email
+    ON external_identities(provider, email);
+CREATE INDEX IF NOT EXISTS idx_external_identities_provider_slug
+    ON external_identities(provider, slug);
+
 -- API Keys table for external API access
 CREATE TABLE IF NOT EXISTS api_keys (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

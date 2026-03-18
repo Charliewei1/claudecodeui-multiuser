@@ -129,6 +129,28 @@ const runMigrations = () => {
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
       )
     `);
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS external_identities (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        provider TEXT NOT NULL,
+        email TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        is_admin BOOLEAN DEFAULT 0,
+        first_seen_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        last_seen_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(provider, email),
+        UNIQUE(provider, slug)
+      )
+    `);
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_external_identities_provider_email
+      ON external_identities(provider, email)
+    `);
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_external_identities_provider_slug
+      ON external_identities(provider, slug)
+    `);
     // Create app_config table if it doesn't exist (for existing installations)
     db.exec(`CREATE TABLE IF NOT EXISTS app_config (
       key TEXT PRIMARY KEY,
@@ -174,6 +196,19 @@ const userDb = {
   hasUsers: () => {
     try {
       const row = db.prepare('SELECT COUNT(*) as count FROM users').get();
+      return row.count > 0;
+    } catch (err) {
+      throw err;
+    }
+  },
+
+  hasUsersExcludingId: (excludedUserId) => {
+    try {
+      if (!excludedUserId) {
+        return userDb.hasUsers();
+      }
+
+      const row = db.prepare('SELECT COUNT(*) as count FROM users WHERE id != ? AND is_active = 1').get(excludedUserId);
       return row.count > 0;
     } catch (err) {
       throw err;
@@ -260,6 +295,15 @@ const userDb = {
     try {
       const row = db.prepare('SELECT has_completed_onboarding FROM users WHERE id = ?').get(userId);
       return row?.has_completed_onboarding === 1;
+    } catch (err) {
+      throw err;
+    }
+  },
+
+  getUserCount: () => {
+    try {
+      const row = db.prepare('SELECT COUNT(*) as count FROM users WHERE is_active = 1').get();
+      return row?.count || 0;
     } catch (err) {
       throw err;
     }
@@ -596,6 +640,121 @@ const appConfigDb = {
   }
 };
 
+const externalIdentitiesDb = {
+  getByEmail: (provider, email) => {
+    try {
+      return db.prepare(`
+        SELECT id, provider, email, slug, is_admin, first_seen_at, last_seen_at
+        FROM external_identities
+        WHERE provider = ? AND email = ?
+      `).get(provider, email);
+    } catch (err) {
+      throw err;
+    }
+  },
+
+  getBySlug: (provider, slug) => {
+    try {
+      return db.prepare(`
+        SELECT id, provider, email, slug, is_admin, first_seen_at, last_seen_at
+        FROM external_identities
+        WHERE provider = ? AND slug = ?
+      `).get(provider, slug);
+    } catch (err) {
+      throw err;
+    }
+  },
+
+  listByProvider: (provider) => {
+    try {
+      return db.prepare(`
+        SELECT id, provider, email, slug, is_admin, first_seen_at, last_seen_at
+        FROM external_identities
+        WHERE provider = ?
+        ORDER BY first_seen_at ASC
+      `).all(provider);
+    } catch (err) {
+      throw err;
+    }
+  },
+
+  getKnownSlugs: (provider) => {
+    try {
+      return db.prepare(`
+        SELECT slug
+        FROM external_identities
+        WHERE provider = ?
+      `).all(provider).map((row) => row.slug);
+    } catch (err) {
+      throw err;
+    }
+  },
+
+  countByProvider: (provider) => {
+    try {
+      const row = db.prepare(`
+        SELECT COUNT(*) as count
+        FROM external_identities
+        WHERE provider = ?
+      `).get(provider);
+      return row?.count || 0;
+    } catch (err) {
+      throw err;
+    }
+  },
+
+  getAdmin: (provider) => {
+    try {
+      return db.prepare(`
+        SELECT id, provider, email, slug, is_admin, first_seen_at, last_seen_at
+        FROM external_identities
+        WHERE provider = ? AND is_admin = 1
+        ORDER BY first_seen_at ASC
+        LIMIT 1
+      `).get(provider);
+    } catch (err) {
+      throw err;
+    }
+  },
+
+  upsert: (provider, email, preferredSlug) => {
+    const transaction = db.transaction((providerName, identityEmail, baseSlug) => {
+      const existing = externalIdentitiesDb.getByEmail(providerName, identityEmail);
+      if (existing) {
+        db.prepare(`
+          UPDATE external_identities
+          SET last_seen_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(existing.id);
+
+        return externalIdentitiesDb.getByEmail(providerName, identityEmail);
+      }
+
+      const slugBase = baseSlug || 'user';
+      let slug = slugBase;
+      let suffix = 2;
+      while (externalIdentitiesDb.getBySlug(providerName, slug)) {
+        slug = `${slugBase}-${suffix}`;
+        suffix += 1;
+      }
+
+      const isAdmin = externalIdentitiesDb.countByProvider(providerName) === 0 ? 1 : 0;
+      const result = db.prepare(`
+        INSERT INTO external_identities (provider, email, slug, is_admin)
+        VALUES (?, ?, ?, ?)
+      `).run(providerName, identityEmail, slug, isAdmin);
+
+      return db.prepare(`
+        SELECT id, provider, email, slug, is_admin, first_seen_at, last_seen_at
+        FROM external_identities
+        WHERE id = ?
+      `).get(result.lastInsertRowid);
+    });
+
+    return transaction(provider, email, preferredSlug);
+  },
+};
+
 // Backward compatibility - keep old names pointing to new system
 const githubTokensDb = {
   createGithubToken: (userId, tokenName, githubToken, description = null) => {
@@ -626,5 +785,6 @@ export {
   sessionNamesDb,
   applyCustomSessionNames,
   appConfigDb,
+  externalIdentitiesDb,
   githubTokensDb // Backward compatibility
 };

@@ -1,17 +1,27 @@
 import express from 'express';
 import bcrypt from 'bcrypt';
-import { userDb, db } from '../database/db.js';
-import { generateToken, authenticateToken } from '../middleware/auth.js';
+import { db, userDb } from '../database/db.js';
+import {
+  authenticateToken,
+  generateToken,
+  getSyntheticCloudflareServiceUserId,
+  getVisibleAuthUser,
+} from '../middleware/auth.js';
+import { AUTH_MODE, IS_CLOUDFLARE_ACCESS } from '../constants/config.js';
 
 const router = express.Router();
 
 // Check auth status and setup requirements
 router.get('/status', async (req, res) => {
   try {
-    const hasUsers = await userDb.hasUsers();
-    res.json({ 
-      needsSetup: !hasUsers,
-      isAuthenticated: false // Will be overridden by frontend if token exists
+    const syntheticServiceUserId = getSyntheticCloudflareServiceUserId();
+    const hasLocalUsers = userDb.hasUsersExcludingId(syntheticServiceUserId);
+
+    res.json({
+      authMode: AUTH_MODE,
+      needsSetup: IS_CLOUDFLARE_ACCESS ? false : !hasLocalUsers,
+      requiresCloudflareAccess: IS_CLOUDFLARE_ACCESS,
+      isAuthenticated: false,
     });
   } catch (error) {
     console.error('Auth status error:', error);
@@ -22,6 +32,10 @@ router.get('/status', async (req, res) => {
 // User registration (setup) - only allowed if no users exist
 router.post('/register', async (req, res) => {
   try {
+    if (IS_CLOUDFLARE_ACCESS) {
+      return res.status(403).json({ error: 'Local registration is disabled while AUTH_MODE=cloudflare-access' });
+    }
+
     const { username, password } = req.body;
     
     // Validate input
@@ -37,8 +51,9 @@ router.post('/register', async (req, res) => {
     db.prepare('BEGIN').run();
     try {
       // Check if users already exist (only allow one user)
-      const hasUsers = userDb.hasUsers();
-      if (hasUsers) {
+      const syntheticServiceUserId = getSyntheticCloudflareServiceUserId();
+      const hasLocalUsers = userDb.hasUsersExcludingId(syntheticServiceUserId);
+      if (hasLocalUsers) {
         db.prepare('ROLLBACK').run();
         return res.status(403).json({ error: 'User already exists. This is a single-user system.' });
       }
@@ -81,6 +96,10 @@ router.post('/register', async (req, res) => {
 // User login
 router.post('/login', async (req, res) => {
   try {
+    if (IS_CLOUDFLARE_ACCESS) {
+      return res.status(403).json({ error: 'Local login is disabled while AUTH_MODE=cloudflare-access' });
+    }
+
     const { username, password } = req.body;
     
     // Validate input
@@ -121,7 +140,8 @@ router.post('/login', async (req, res) => {
 // Get current user (protected route)
 router.get('/user', authenticateToken, (req, res) => {
   res.json({
-    user: req.user
+    authMode: AUTH_MODE,
+    user: getVisibleAuthUser(req),
   });
 });
 
@@ -129,7 +149,7 @@ router.get('/user', authenticateToken, (req, res) => {
 router.post('/logout', authenticateToken, (req, res) => {
   // In a simple JWT system, logout is mainly client-side
   // This endpoint exists for consistency and potential future logging
-  res.json({ success: true, message: 'Logged out successfully' });
+  res.json({ success: true, message: 'Logged out successfully', authMode: AUTH_MODE });
 });
 
 export default router;
